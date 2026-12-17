@@ -1,0 +1,10 @@
+[project]
+name = "spiking-flatland"
+version = "0.1.0"
+description = "Bit-packed spiking network with local three-factor learning in a 2D world"
+requires-python = ">=3.11"
+dependencies = ["numpy", "cupy-cuda12x[ctk]", "fastapi", "uvicorn[standard]"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

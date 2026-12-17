@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spiking Flatland</title>
+<style>
+  :root { --bg:#111418; --panel:#1a1f26; --ink:#e6e8eb; --dim:#8b949e; --line:#2b323c; --accent:#6cb6ff; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:13px/1.4 system-ui, sans-serif; }
+  header { display:flex; flex-wrap:wrap; gap:12px; align-items:center; padding:10px 16px; border-bottom:1px solid var(--line); }
+  header h1 { font-size:15px; margin:0 12px 0 0; font-weight:600; }
+  button, select, input { background:var(--panel); color:var(--ink); border:1px solid var(--line); border-radius:6px; padding:4px 10px; font:inherit; }
+  button.on { border-color:var(--accent); color:var(--accent); }
+  main { display:grid; grid-template-columns:minmax(320px, 560px) 1fr; gap:16px; padding:16px; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px; }
+  .panel h2 { font-size:12px; font-weight:600; color:var(--dim); margin:0 0 6px; text-transform:uppercase; letter-spacing:.04em; }
+  canvas { width:100%; display:block; }
+  .stats { display:grid; grid-template-columns:repeat(4, 1fr); gap:8px; margin-top:8px; }
+  .stat b { display:block; font-size:16px; }
+  .stat span { color:var(--dim); font-size:11px; }
+  .right { display:grid; gap:16px; align-content:start; }
+  .legend { color:var(--dim); font-size:11px; margin-top:4px; }
+  .legend i { display:inline-block; width:10px; height:2px; margin:0 4px 3px 10px; vertical-align:middle; }
+  @media (max-width: 900px) { main { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Spiking Flatland</h1>
+  <button id="pause">Pause</button>
+  <button id="learn">Learning</button>
+  <button id="fast">Fast</button>
+  <label>Agent <input id="agent" type="number" min="0" value="0" style="width:70px"></label>
+  <label>Word cue <select id="word">
+    <option value="-1">off (from vision)</option><option value="0">circle</option>
+    <option value="1">triangle</option><option value="2">square</option></select></label>
+  <span id="status" style="color:var(--dim)"></span>
+</header>
+<main>
+  <section class="panel">
+    <h2>Room</h2>
+    <canvas id="room" width="560" height="560"></canvas>
+    <canvas id="retina" width="560" height="28" style="margin-top:6px"></canvas>
+    <div class="stats">
+      <div class="stat"><b id="s-energy">–</b><span>energy</span></div>
+      <div class="stat"><b id="s-motor">–</b><span>forward / turn</span></div>
+      <div class="stat"><b id="s-food">–</b><span>food / poison (all)</span></div>
+      <div class="stat"><b id="s-bumps">–</b><span>bumps / deaths (all)</span></div>
+    </div>
+  </section>
+  <section class="right">
+    <div class="panel">
+      <h2>Population, per 1000 agent-steps</h2>
+      <canvas id="hist" width="900" height="220"></canvas>
+      <div class="legend"><i style="background:#ff7b72"></i>bumps ÷10<i style="background:#7ee787"></i>food<i style="background:#d2a8ff"></i>poison<i style="background:#ffa657"></i>deaths<i style="background:#6cb6ff"></i>mean energy ×10</div>
+    </div>
+    <div class="panel">
+      <h2>Watched agent: energy and dopamine</h2>
+      <canvas id="energy" width="900" height="120"></canvas>
+    </div>
+    <div class="panel">
+      <h2>Spike raster (sampled neurons, last 200 ticks)</h2>
+      <canvas id="raster" width="900" height="260"></canvas>
+    </div>
+  </section>
+</main>
+<script>
+const KIND_COLOR = ["#3fb950", "#f85149", "#4f74ff"];
+let WALL = "#4f74ff";  // replaced by the world's wall_color on each frame
+let ws, frame = null;
+
+function send(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
+function connect() {
+  ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.onmessage = e => { frame = JSON.parse(e.data); draw(); };
+  ws.onclose = () => setTimeout(connect, 1000);
+}
+document.getElementById("pause").onclick = () => send({cmd: "pause", on: !frame?.paused});
+document.getElementById("learn").onclick = () => send({cmd: "learn", on: !frame?.learn});
+document.getElementById("fast").onclick = () => send({cmd: "fast", on: !frame?.fast});
+document.getElementById("agent").onchange = e => send({cmd: "watch", agent: +e.target.value});
+document.getElementById("word").onchange = e => send({cmd: "word", type: +e.target.value});
+
+function sizeCanvas(c) {
+  const r = window.devicePixelRatio || 1, w = c.clientWidth, h = c.height / c.width * w;
+  if (c._w !== w) { c.width = w * r; c.height = h * r; c._w = w; c._h = h; }
+  const g = c.getContext("2d"); g.setTransform(r, 0, 0, r, 0, 0); return [g, w, h];
+}
+
+function draw() {
+  const f = frame;
+  document.getElementById("pause").classList.toggle("on", f.paused);
+  document.getElementById("learn").classList.toggle("on", f.learn);
+  document.getElementById("fast").classList.toggle("on", f.fast);
+  document.getElementById("status").textContent = `step ${f.step} · ${f.n_agents} agents · watching #${f.watch}`;
+  const a = f.world.agent;
+  document.getElementById("s-energy").textContent = a.energy.toFixed(2);
+  document.getElementById("s-motor").textContent = `${f.motor.fwd.toFixed(2)} / ${f.motor.turn.toFixed(2)}`;
+  document.getElementById("s-food").textContent = `${f.totals.food} / ${f.totals.poison}`;
+  document.getElementById("s-bumps").textContent = `${f.totals.bumps} / ${f.totals.deaths}`;
+  drawRoom(f); drawRetina(f); drawHistory(f); drawEnergy(f); drawRaster(f);
+}
+
+function drawRoom(f) {
+  if (f.world.wall_color) WALL = "rgb(" + f.world.wall_color.map(c => Math.round(c * 255)).join(",") + ")";
+  const [g, W, H] = sizeCanvas(document.getElementById("room"));
+  const L = f.world.room, s = W / L, wrap = !!f.world.wrap;
+  g.fillStyle = "#0b0e12"; g.fillRect(0, 0, W, H);
+  if (wrap) { g.strokeStyle = "rgba(140,140,140,.35)"; g.setLineDash([4, 6]); g.lineWidth = 1; g.strokeRect(0.5, 0.5, W - 1, H - 1); g.setLineDash([]); }
+  else { g.strokeStyle = WALL; g.lineWidth = 4; g.strokeRect(2, 2, W - 4, H - 4); }
+  // on a torus draw every object at its 3x3 copies, so things crossing an edge show up on the other side
+  const offs = wrap ? [-1, 0, 1].flatMap(i => [-1, 0, 1].map(j => [i * L, j * L])) : [[0, 0]];
+  const a = f.world.agent, n = f.rays.dist.length, half = f.fov * Math.PI / 360;
+  for (const [ox, oy] of offs) {
+    const X = x => (x + ox) * s, Y = y => H - (y + oy) * s;
+    g.lineWidth = 1;
+    for (let i = 0; i < n; i++) {
+      const ang = a.heading + half - i * (2 * half / Math.max(n - 1, 1)), d = f.rays.dist[i], h = f.rays.hit[i];
+      g.strokeStyle = h < 0 ? (wrap ? "rgba(140,140,140,.10)" : "rgba(79,116,255,.18)") : KIND_COLOR[f.world.shapes[h].kind] + "55";
+      g.beginPath(); g.moveTo(X(a.x), Y(a.y)); g.lineTo(X(a.x + Math.cos(ang) * d), Y(a.y + Math.sin(ang) * d)); g.stroke();
+    }
+    for (const sh of f.world.shapes) {
+      g.fillStyle = KIND_COLOR[sh.kind]; g.beginPath();
+      if (sh.type === 0) g.arc(X(sh.x), Y(sh.y), sh.r * s, 0, 2 * Math.PI);
+      else { const v = sh.type === 1 ? sh.verts.slice(0, 3) : sh.verts; v.forEach(([x, y], i) => i ? g.lineTo(X(x), Y(y)) : g.moveTo(X(x), Y(y))); g.closePath(); }
+      g.fill();
+    }
+    if (f.trail.length > 1) {   // break the line where the agent jumped across an edge
+      g.strokeStyle = "rgba(108,182,255,.45)"; g.lineWidth = 1.5; g.beginPath();
+      f.trail.forEach(([x, y], i) => {
+        const p = f.trail[i - 1];
+        if (i && Math.abs(x - p[0]) < L / 2 && Math.abs(y - p[1]) < L / 2) g.lineTo(X(x), Y(y)); else g.moveTo(X(x), Y(y));
+      });
+      g.stroke();
+    }
+    g.fillStyle = "#e6e8eb"; g.beginPath(); g.arc(X(a.x), Y(a.y), a.radius * s, 0, 2 * Math.PI); g.fill();
+    g.strokeStyle = "#0b0e12"; g.lineWidth = 2; g.beginPath(); g.moveTo(X(a.x), Y(a.y));
+    g.lineTo(X(a.x + Math.cos(a.heading) * a.radius), Y(a.y + Math.sin(a.heading) * a.radius)); g.stroke();
+  }
+}
+
+function drawRetina(f) {
+  const [g, W, H] = sizeCanvas(document.getElementById("retina"));
+  const n = f.rays.dist.length, w = W / n;
+  for (let i = 0; i < n; i++) {
+    const h = f.rays.hit[i], near = Math.max(0, 1 - f.rays.dist[i] / 6);
+    g.fillStyle = h < 0 ? (f.world.wrap ? "#0b0e12" : WALL) : KIND_COLOR[f.world.shapes[h].kind];
+    g.globalAlpha = 0.25 + 0.75 * near; g.fillRect(i * w, 0, Math.ceil(w), H);
+  }
+  g.globalAlpha = 1;
+}
+
+function line(g, xs, ys, color, x0, y0, w, h, ymin, ymax) {
+  if (ys.length < 2) return;
+  g.strokeStyle = color; g.lineWidth = 1.5; g.beginPath();
+  ys.forEach((v, i) => { const x = x0 + (xs[i] - xs[0]) / Math.max(xs[xs.length - 1] - xs[0], 1) * w;
+    const y = y0 + h - (v - ymin) / (ymax - ymin) * h; i ? g.lineTo(x, y) : g.moveTo(x, y); });
+  g.stroke();
+}
+
+function drawHistory(f) {
+  const [g, W, H] = sizeCanvas(document.getElementById("hist"));
+  g.clearRect(0, 0, W, H);
+  const hs = f.history; if (hs.length < 2) { g.fillStyle = "#8b949e"; g.fillText("collecting…", 10, 20); return; }
+  const xs = hs.map(r => r.step);
+  const series = [[hs.map(r => r.bumps / 10), "#ff7b72"], [hs.map(r => r.food), "#7ee787"], [hs.map(r => r.poison), "#d2a8ff"],
+                  [hs.map(r => r.deaths), "#ffa657"], [hs.map(r => r.energy * 10), "#6cb6ff"]];
+  const ymax = Math.max(1, ...series.flatMap(s => s[0]));
+  g.strokeStyle = "#2b323c"; g.fillStyle = "#8b949e";
+  for (let k = 0; k <= 4; k++) { const y = 10 + (H - 30) * k / 4; g.beginPath(); g.moveTo(40, y); g.lineTo(W, y); g.stroke();
+    g.fillText((ymax * (1 - k / 4)).toFixed(1), 4, y + 4); }
+  g.fillText(`step ${xs[0]}`, 40, H - 4); g.fillText(`${xs[xs.length - 1]}`, W - 50, H - 4);
+  for (const [ys, c] of series) line(g, xs, ys, c, 40, 10, W - 45, H - 30, 0, ymax);
+}
+
+function drawEnergy(f) {
+  const [g, W, H] = sizeCanvas(document.getElementById("energy"));
+  g.clearRect(0, 0, W, H);
+  const n = f.energy.length, xs = [...Array(n).keys()];
+  g.strokeStyle = "#2b323c"; g.beginPath(); g.moveTo(0, H / 2); g.lineTo(W, H / 2); g.stroke();
+  line(g, xs, f.energy, "#6cb6ff", 0, 4, W, H / 2 - 8, 0, 1);
+  const bw = W / Math.max(n, 1);
+  f.dop.forEach((d, i) => { if (!d) return; const h = Math.min(Math.abs(d) / 127, 1) * (H / 2 - 6);
+    g.fillStyle = d > 0 ? "#7ee787" : "#ff7b72"; g.fillRect(i * bw, d > 0 ? 3 * H / 4 - h : 3 * H / 4, Math.max(bw, 1), h); });
+  g.fillStyle = "#8b949e"; g.fillText("energy", 4, 12); g.fillText("dopamine", 4, H / 2 + 12);
+}
+
+function drawRaster(f) {
+  const [g, W, H] = sizeCanvas(document.getElementById("raster"));
+  g.fillStyle = "#0b0e12"; g.fillRect(0, 0, W, H);
+  const labels = f.raster.labels, rows = labels.reduce((s, l) => s + l.rows, 0), rh = H / rows;
+  const ticks = f.raster.ticks, tw = (W - 60) / 200;
+  let r0 = 0;
+  g.font = "11px system-ui";
+  for (const l of labels) {
+    g.fillStyle = "#8b949e"; g.fillText(l.name, 4, (r0 + l.rows / 2) * rh + 4);
+    g.strokeStyle = "#2b323c"; g.beginPath(); g.moveTo(60, r0 * rh); g.lineTo(W, r0 * rh); g.stroke();
+    r0 += l.rows;
+  }
+  g.fillStyle = "#e6e8eb";
+  ticks.forEach((idx, t) => { for (const r of idx) g.fillRect(60 + t * tw, r * rh, Math.max(tw, 1), Math.max(rh - 0.5, 1)); });
+}
+connect();
+</script>
+</body>
+</html>
